@@ -1,0 +1,238 @@
+version: "3.9"
+
+# FIX BUG 14: NEXT_PUBLIC_* passed as build.args (baked at compile time)
+# FIX BUG 15: timescaledb pinned to 2.14.2-pg15 (not latest)
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v23.3.5
+    container_name: markops-redpanda
+    command:
+      - redpanda
+      - start
+      - --smp 1
+      - --overprovisioned
+      - --node-id 0
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --default-log-level=info
+    ports:
+      - "19092:19092"
+      - "18082:18082"
+      - "18081:18081"
+      - "9644:9644"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - markops
+
+  redis:
+    image: redis:7-alpine
+    container_name: markops-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - markops
+
+  timescaledb:
+    image: timescale/timescaledb:2.14.2-pg15
+    container_name: markops-timescaledb
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: markops
+    ports:
+      - "5432:5432"
+    volumes:
+      - timescale-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d markops"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - markops
+
+  ingestion:
+    build: ./ingestion
+    container_name: markops-ingestion
+    environment:
+      REDPANDA_BROKERS: redpanda:9092
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      LOG_LEVEL: INFO
+      MOCK_TICK_INTERVAL_MS: 200
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - markops
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  stream-processor:
+    build: ./stream-processor
+    container_name: markops-stream-processor
+    environment:
+      REDPANDA_BROKERS: redpanda:9092
+      REDIS_URL: redis://redis:6379
+      TIMESCALEDB_URL: postgresql://postgres:postgres@timescaledb:5432/markops
+      LOG_LEVEL: INFO
+      CONSUMER_GROUP: stream-processor-v1
+      COMMIT_EVERY: "10"
+      MAX_REQUEUE_SIZE: "5000"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - markops
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  quote-api:
+    build: ./quote-api
+    container_name: markops-quote-api
+    environment:
+      REDIS_URL: redis://redis:6379
+      TIMESCALEDB_URL: postgresql://postgres:postgres@timescaledb:5432/markops
+      API_PORT: 8000
+      LOG_LEVEL: INFO
+      REDIS_RECOVERY_INTERVAL_SEC: "5"
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - markops
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  websocket-gateway:
+    build: ./websocket-gateway
+    container_name: markops-ws-gateway
+    environment:
+      REDIS_URL: redis://redis:6379
+      WS_PORT: 8080
+      LOG_LEVEL: info
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - markops
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  ui:
+    build:
+      context: ./ui
+      args:
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8080}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    container_name: markops-ui
+    environment:
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8080}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - websocket-gateway
+      - quote-api
+    restart: unless-stopped
+    networks:
+      - markops
+
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    container_name: markops-prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - markops
+
+  grafana:
+    image: grafana/grafana:10.3.1
+    container_name: markops-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - markops
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.55.0
+    container_name: markops-redis-exporter
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    ports:
+      - "9121:9121"
+    depends_on:
+      - redis
+    networks:
+      - markops
+
+volumes:
+  redpanda-data:
+  redis-data:
+  timescale-data:
+  prometheus-data:
+  grafana-data:
+
+networks:
+  markops:
+    driver: bridge
